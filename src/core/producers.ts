@@ -56,13 +56,14 @@ export function signedBytes(bytes: number): string {
   return `${sign}${Math.round(abs / 1024)} KiB`;
 }
 
-/** "14 / 4", "38.4 GiB / 50 GiB", "thinned". */
+/** "14 / 4", "26 / 40 registered", "38.4 GiB ≥ 50 GiB", "thinned". */
 export function valueText(p: Producer): string {
   const show = (v: number | string | null) =>
     v === null ? "?" : typeof v === "number" ? (p.kind === "floor" || p.kind === "target" ? gib(v) : trim(v)) : v;
-  if (p.limit === null) return show(p.value);
+  const suffix = p.kind === "registered_count" ? " registered" : "";
+  if (p.limit === null) return `${show(p.value)}${p.value !== null ? suffix : ""}`;
   const sep = p.kind === "floor" ? " ≥ " : p.kind === "target" ? " → " : " / ";
-  return `${show(p.value)}${sep}${show(p.limit)}`;
+  return `${show(p.value)}${sep}${show(p.limit)}${suffix}`;
 }
 
 /** "Team A · T-101 · run the reaper". */

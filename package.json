@@ -42,6 +42,7 @@
     "demo": "tsc -p tsconfig.json && node bin/fix-storage.cjs --demo",
     "plain": "tsc -p tsconfig.json && node bin/fix-storage.cjs --plain",
     "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
     "test": "node --test",
     "prepack": "npm run build",
     "clean": "rm -rf dist"
