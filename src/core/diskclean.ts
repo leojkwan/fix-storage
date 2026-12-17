@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 export type Loaded<T> = { ok: true; value: T } | { ok: false; reason: string };
 
-export type ProducerKind = "floor" | "target" | "setting" | "count";
+export type ProducerKind = "floor" | "target" | "setting" | "count" | "registered_count";
 export type ProducerState = "ok" | "fail" | "gap" | "unknown";
 export type Route = "self" | "owner" | "reap";
 
@@ -76,8 +76,9 @@ export interface DiskCleanSource {
 export const GIB = 2 ** 30;
 export const DOCTOR_SCHEMA = "disk-clean.doctor/1";
 export const DOCTOR_TIMEOUT_MS = 60_000;
+export const DOCTOR_KILL_GRACE_MS = 250;
 
-const KINDS: ProducerKind[] = ["floor", "target", "setting", "count"];
+const KINDS: ProducerKind[] = ["floor", "target", "setting", "count", "registered_count"];
 const STATES: ProducerState[] = ["ok", "fail", "gap", "unknown"];
 const ROUTES: Route[] = ["self", "owner", "reap"];
 
@@ -163,41 +164,128 @@ export function parseDoctor(stdout: string, exitCode: number | null): Loaded<Doc
   };
 }
 
-/** Runs the doctor script. Resolves on our own timer so a stuck child can never hang the app. */
-export function runDoctor(dir: string, timeoutMs = DOCTOR_TIMEOUT_MS): { done: Promise<Loaded<Doctor>>; cancel(): void } {
+/**
+ * Runs the doctor script in its own process group so timeouts and cancellations
+ * terminate the shell and any child processes it spawned (SIGTERM, then SIGKILL).
+ */
+export function runDoctor(
+  dir: string,
+  timeoutMs = DOCTOR_TIMEOUT_MS,
+  killGraceMs = DOCTOR_KILL_GRACE_MS,
+): { done: Promise<Loaded<Doctor>>; cancel(): void } {
   const script = join(dir, "scripts", "producer-doctor.sh");
   let finish: (result: Loaded<Doctor>) => void = () => {};
   let settled = false;
+  let stopReason: string | null = null;
   let timer: NodeJS.Timeout | null = null;
-  const child = spawn("bash", [script, "--json"], { stdio: ["ignore", "pipe", "ignore"] });
+  let graceTimer: NodeJS.Timeout | null = null;
+  let pollTimer: NodeJS.Timeout | null = null;
+  let hardTimer: NodeJS.Timeout | null = null;
+  const child = spawn("bash", [script, "--json"], { stdio: ["ignore", "pipe", "ignore"], detached: true });
 
-  const stop = () => {
-    child.stdout?.destroy();
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  const clearStopTimers = () => {
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
   };
+
   const done = new Promise<Loaded<Doctor>>((resolve) => {
     finish = (result) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearStopTimers();
       resolve(result);
     };
   });
 
+  const killGroup = (signal: NodeJS.Signals) => {
+    const pid = child.pid;
+    if (typeof pid === "number" && pid > 0) {
+      try {
+        process.kill(-pid, signal);
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") return;
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+  };
+
+  const groupAlive = (): boolean => {
+    const pid = child.pid;
+    if (typeof pid !== "number" || pid <= 0) return false;
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException | null)?.code !== "ESRCH";
+    }
+  };
+
+  const finishIfGone = () => {
+    if (stopReason !== null && !groupAlive()) finish({ ok: false, reason: stopReason });
+  };
+
+  const stop = (reason: string) => {
+    if (settled || stopReason !== null) return;
+    stopReason = reason;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    child.stdout?.destroy();
+    killGroup("SIGTERM");
+    if (!groupAlive()) {
+      finish({ ok: false, reason });
+      return;
+    }
+    pollTimer = setInterval(finishIfGone, 20);
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (settled) return;
+      if (groupAlive()) killGroup("SIGKILL");
+      finishIfGone();
+      if (!settled) {
+        hardTimer = setTimeout(() => finish({ ok: false, reason }), 200);
+      }
+    }, Math.max(0, killGraceMs));
+  };
+
   const chunks: Buffer[] = [];
   child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
-  child.on("error", (error) => finish({ ok: false, reason: `could not run the doctor: ${error.message}` }));
-  child.on("close", (code) => finish(parseDoctor(Buffer.concat(chunks).toString("utf8"), code)));
+  child.on("exit", finishIfGone);
+  child.on("error", (error) => {
+    if (stopReason !== null) return;
+    finish({ ok: false, reason: `could not run the doctor: ${error.message}` });
+  });
+  child.on("close", (code) => {
+    if (stopReason !== null) {
+      finishIfGone();
+      return;
+    }
+    finish(parseDoctor(Buffer.concat(chunks).toString("utf8"), code));
+  });
   timer = setTimeout(() => {
-    stop();
-    finish({ ok: false, reason: `doctor timed out after ${Math.round(timeoutMs / 1000)} s` });
+    stop(`doctor timed out after ${Math.round(timeoutMs / 1000)} s`);
   }, timeoutMs);
 
   return {
     done,
     cancel() {
-      stop();
-      finish({ ok: false, reason: "doctor run cancelled" });
+      stop("doctor run cancelled");
     },
   };
 }
@@ -205,12 +293,53 @@ export function runDoctor(dir: string, timeoutMs = DOCTOR_TIMEOUT_MS): { done: P
 // ---- receipts -----------------------------------------------------------------
 
 const REAP_FILE = /^build-output-reap-.+-(plan|execute)\.json$/;
+const CYCLE_FILE = /^disk-clean-cycle-.+-(plan|execute)\.json$/;
+const LOG_COMPRESS_FILE = /^log-compress-.+\.jsonl$/;
 const WORKTREE_DIR = /^worktree-execute-[A-Za-z0-9._-]+$/;
+const COMPACT_UTC = /(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(?:(\d{1,6}))?Z/;
 
 function isoMs(v: unknown): number | null {
   if (typeof v !== "string") return null;
   const ms = Date.parse(v);
   return Number.isFinite(ms) ? ms : null;
+}
+
+function stampMs(id: string): number | null {
+  const m = COMPACT_UTC.exec(id);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s, frac = ""] = m;
+  const ms = frac.slice(0, 3).padEnd(3, "0");
+  const iso = `${y}-${mo}-${d}T${h}:${mi}:${s}.${ms}Z`;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return new Date(parsed).toISOString() === iso ? parsed : null;
+}
+
+function parseRefusal(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed === "" ? null : trimmed;
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    const parts = value
+      .map((entry) => {
+        if (typeof entry === "string") return entry.trim();
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const e = entry as Record<string, unknown>;
+          const kind = str(e.kind).trim();
+          const detail = (str(e.detail) || str(e.reason) || str(e.status)).trim();
+          return [kind, detail].filter(Boolean).join(": ");
+        }
+        return "";
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("; ") : "refused";
+  }
+  if (value && typeof value === "object") {
+    const e = value as Record<string, unknown>;
+    return (str(e.detail) || str(e.reason) || str(e.status)).trim() || "refused";
+  }
+  return null;
 }
 
 function bump(counts: Record<string, number>, key: string, by = 1) {
@@ -223,7 +352,7 @@ export function parseReapReceipt(id: string, text: string): Receipt {
   let r: Record<string, unknown>;
   try {
     const raw = JSON.parse(text);
-    if (!raw || typeof raw !== "object") throw new Error("not an object");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
     r = raw as Record<string, unknown>;
   } catch {
     return { id, tool: "build-output-reap", mode: fileMode, at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
@@ -262,6 +391,153 @@ export function parseReapReceipt(id: string, text: string): Receipt {
   };
 }
 
+/** One disk-clean-cycle receipt (JSON, plan or execute). */
+export function parseCycleReceipt(id: string, text: string): Receipt {
+  const fileMode = CYCLE_FILE.exec(id)?.[1] === "execute" ? "execute" : "plan";
+  let r: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(text);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
+    r = raw as Record<string, unknown>;
+  } catch {
+    return { id, tool: "disk-clean-cycle", mode: fileMode, at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
+  }
+  const mode = r.mode === "execute" || r.mode === "plan" ? r.mode : fileMode;
+  const counts: Record<string, number> = {};
+  if (mode === "execute" && Array.isArray(r.results)) {
+    for (const entry of r.results) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        bump(counts, "unrecorded");
+        continue;
+      }
+      const res = entry as Record<string, unknown>;
+      const status = typeof res.status === "string" && res.status ? res.status : "unrecorded";
+      bump(counts, status);
+      if (num(res.removed) && res.removed > 0) bump(counts, "removed", res.removed);
+      if (num(res.compressed) && res.compressed > 0) bump(counts, "compressed", res.compressed);
+    }
+  } else if (Array.isArray(r.actions)) {
+    for (const entry of r.actions) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        bump(counts, "unrecorded");
+        continue;
+      }
+      const action = entry as Record<string, unknown>;
+      const status = typeof action.status === "string" && action.status ? action.status : "unrecorded";
+      bump(counts, status);
+    }
+  }
+
+  const state = str(r.state, "unknown") || "unknown";
+  const refusal = parseRefusal(r.refusal);
+  let freedBytes: number | null = null;
+  if (mode === "execute" && state === "complete" && refusal === null && !(counts.refused > 0)) {
+    if (num(r.free_start_bytes) && num(r.free_end_bytes)) freedBytes = r.free_end_bytes - r.free_start_bytes;
+    else if (num(r.freed_total_bytes)) freedBytes = r.freed_total_bytes;
+  }
+  return {
+    id,
+    tool: str(r.tool, "disk-clean-cycle") || "disk-clean-cycle",
+    mode,
+    at: isoMs(r.finished_at) ?? isoMs(r.started_at) ?? stampMs(id),
+    state,
+    refusal,
+    freedBytes,
+    counts,
+  };
+}
+
+/**
+ * One log-compress execute receipt (JSONL: start event, per-file records, end event).
+ * Only a clean exit 0 end event without refusals or failures may claim a df change.
+ */
+export function parseLogCompressReceipt(id: string, text: string): Receipt {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
+  if (lines.length === 0) {
+    return { id, tool: "log-compress", mode: "execute", at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
+  }
+  let start: Record<string, unknown> | null = null;
+  let end: Record<string, unknown> | null = null;
+  const counts: Record<string, number> = {};
+  let refusal: string | null = null;
+  let failure: string | null = null;
+  let hadProblem = false;
+
+  for (const line of lines) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      return { id, tool: "log-compress", mode: "execute", at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { id, tool: "log-compress", mode: "execute", at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
+    }
+    const rec = raw as Record<string, unknown>;
+    if (rec.event === "start") {
+      start = rec;
+    } else if (rec.event === "end") {
+      end = rec;
+    } else if (rec.ok === true) {
+      bump(counts, "compressed");
+    } else if (rec.ok === false) {
+      hadProblem = true;
+      if (typeof rec.refused === "string" && rec.refused) {
+        bump(counts, "refused");
+        refusal ??= rec.refused;
+      } else if (typeof rec.left_at === "string" && rec.left_at) {
+        bump(counts, "left-behind");
+        failure ??= "original left behind";
+      } else if (typeof rec.failed === "string" && rec.failed) {
+        bump(counts, "failed");
+        failure ??= rec.failed;
+      } else {
+        bump(counts, "failed");
+      }
+    } else {
+      bump(counts, "unrecorded");
+    }
+  }
+
+  const mode: "plan" | "execute" = end?.mode === "plan" || start?.mode === "plan" ? "plan" : "execute";
+  const at = isoMs(end?.finished_at) ?? isoMs(start?.started_at) ?? stampMs(id);
+
+  let state: string;
+  if (!end) {
+    state = "incomplete";
+  } else if (end.exit === 0) {
+    state = "complete";
+  } else if (end.exit === 130) {
+    state = "interrupted";
+  } else if (end.exit === 4) {
+    state = "hash-mismatch";
+  } else if (end.exit === 3) {
+    state = refusal ? "refused" : "failed";
+  } else {
+    state = num(end.exit) ? `exit-${end.exit}` : "unknown";
+  }
+
+  const effectiveRefusal = refusal ?? (state !== "complete" ? failure : null);
+  let freedBytes: number | null = null;
+  if (mode === "execute" && state === "complete" && effectiveRefusal === null && !hadProblem && end) {
+    if (num(end.df_delta_bytes)) freedBytes = end.df_delta_bytes;
+    else if (start && num(start.df_free_bytes) && num(end.df_free_bytes)) {
+      freedBytes = end.df_free_bytes - start.df_free_bytes;
+    }
+  }
+
+  return {
+    id,
+    tool: "log-compress",
+    mode,
+    at,
+    state,
+    refusal: effectiveRefusal,
+    freedBytes,
+    counts,
+  };
+}
+
 /**
  * One worktree execute receipt (TSV: time, path, result, detail, df_delta_bytes).
  * A path is counted once, by its last result. The TOTAL row carries the run's
@@ -269,19 +545,32 @@ export function parseReapReceipt(id: string, text: string): Receipt {
  */
 export function parseWorktreeReceipt(id: string, text: string): Receipt {
   const rows = text.split(/\r?\n/).filter((line) => line.trim() !== "");
+  if (rows.length === 0) {
+    return { id, tool: "worktree", mode: "execute", at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
+  }
+  const hasHeader = rows[0].split("\t")[0] === "time";
   const last = new Map<string, string>();
   let total: string[] | null = null;
   let lastTime: number | null = null;
+  let parsedRows = 0;
   for (const [index, line] of rows.entries()) {
     const cols = line.split("\t");
-    if (index === 0 && cols[0] === "time") continue;
+    if (index === 0 && hasHeader) continue;
+    if (cols.length < 3) continue;
     const time = Number(cols[0]);
     if (Number.isFinite(time) && cols[0] !== "") lastTime = time * 1000;
     if (cols[1] === "TOTAL") {
       total = cols;
+      parsedRows++;
       continue;
     }
-    if (cols.length >= 3 && cols[1]) last.set(cols[1], (cols[2] || "unrecorded").toLowerCase());
+    if (cols[1]) {
+      last.set(cols[1], (cols[2] || "unrecorded").toLowerCase());
+      parsedRows++;
+    }
+  }
+  if (!hasHeader && parsedRows === 0) {
+    return { id, tool: "worktree", mode: "execute", at: null, state: "unreadable", refusal: null, freedBytes: null, counts: {} };
   }
   const counts: Record<string, number> = {};
   for (const result of last.values()) bump(counts, result);
@@ -328,11 +617,23 @@ export async function readReceipts(dir: string, limit = 20): Promise<Loaded<Rece
       } catch {
         found.push(parseReapReceipt(name, ""));
       }
+    } else if (CYCLE_FILE.test(name)) {
+      try {
+        found.push(parseCycleReceipt(name, await fsp.readFile(join(receiptsDir, name), "utf8")));
+      } catch {
+        found.push(parseCycleReceipt(name, ""));
+      }
+    } else if (LOG_COMPRESS_FILE.test(name)) {
+      try {
+        found.push(parseLogCompressReceipt(name, await fsp.readFile(join(receiptsDir, name), "utf8")));
+      } catch {
+        found.push(parseLogCompressReceipt(name, ""));
+      }
     } else if (WORKTREE_DIR.test(name)) {
       try {
         found.push(parseWorktreeReceipt(name, await fsp.readFile(join(receiptsDir, name, "receipt.tsv"), "utf8")));
       } catch {
-        // A folder without a receipt is not a run we can say anything about.
+        found.push(parseWorktreeReceipt(name, ""));
       }
     }
   }
