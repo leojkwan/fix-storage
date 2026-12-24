@@ -77,6 +77,8 @@ export const GIB = 2 ** 30;
 export const DOCTOR_SCHEMA = "disk-clean.doctor/1";
 export const DOCTOR_TIMEOUT_MS = 60_000;
 export const DOCTOR_KILL_GRACE_MS = 250;
+export const MAX_DOCTOR_STDOUT_BYTES = 4 * 1024 * 1024;
+export const MAX_RECEIPT_BYTES = 16 * 1024 * 1024;
 
 const KINDS: ProducerKind[] = ["floor", "target", "setting", "count", "registered_count"];
 const STATES: ProducerState[] = ["ok", "fail", "gap", "unknown"];
@@ -117,7 +119,7 @@ export function parseDoctor(stdout: string, exitCode: number | null): Loaded<Doc
   } catch {
     return { ok: false, reason: "doctor output is not JSON" };
   }
-  if (!raw || typeof raw !== "object") return { ok: false, reason: "doctor output is not an object" };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, reason: "doctor output is not an object" };
   const r = raw as Record<string, unknown>;
   if (r.schema !== DOCTOR_SCHEMA) return { ok: false, reason: `doctor schema is ${JSON.stringify(r.schema)}, expected ${DOCTOR_SCHEMA}` };
   const f = r.free as Record<string, unknown> | undefined;
@@ -152,7 +154,7 @@ export function parseDoctor(stdout: string, exitCode: number | null): Loaded<Doc
         gib: f.gib,
         floor_gib: f.floor_gib,
         target_gib: f.target_gib,
-        gap_gib: num(f.gap_gib) ? f.gap_gib : Math.max(0, f.target_gib - f.gib),
+        gap_gib: num(f.gap_gib) && f.gap_gib >= 0 ? f.gap_gib : Math.max(0, f.target_gib - f.gib),
         state: str(f.state, "unknown"),
       },
       producers,
@@ -265,7 +267,16 @@ export function runDoctor(
   };
 
   const chunks: Buffer[] = [];
-  child.stdout?.on("data", (chunk: Buffer) => chunks.push(chunk));
+  let stdoutBytes = 0;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (stopReason !== null) return;
+    stdoutBytes += chunk.length;
+    if (stdoutBytes > MAX_DOCTOR_STDOUT_BYTES) {
+      stop("doctor output exceeded size limit");
+      return;
+    }
+    chunks.push(chunk);
+  });
   child.on("exit", finishIfGone);
   child.on("error", (error) => {
     if (stopReason !== null) return;
@@ -373,7 +384,7 @@ export function parseReapReceipt(id: string, text: string): Receipt {
   // Freed space is what df saw between the start and the end of an execute run. A plan frees nothing.
   // Only a run that finished and was not refused may claim it: df also moves for other writers.
   const state = str(r.state, "unknown") || "unknown";
-  const refusal = typeof r.refusal === "string" && r.refusal ? r.refusal : null;
+  const refusal = parseRefusal(r.refusal);
   let freedBytes: number | null = null;
   if (mode === "execute" && state === "complete" && refusal === null) {
     if (num(r.free_start_bytes) && num(r.free_end_bytes)) freedBytes = r.free_end_bytes - r.free_start_bytes;
@@ -557,8 +568,9 @@ export function parseWorktreeReceipt(id: string, text: string): Receipt {
     const cols = line.split("\t");
     if (index === 0 && hasHeader) continue;
     if (cols.length < 3) continue;
-    const time = Number(cols[0]);
-    if (Number.isFinite(time) && cols[0] !== "") lastTime = time * 1000;
+    const timeRaw = cols[0].trim();
+    const time = timeRaw === "" ? NaN : Number(timeRaw);
+    if (Number.isFinite(time)) lastTime = time * 1000;
     if (cols[1] === "TOTAL") {
       total = cols;
       parsedRows++;
@@ -575,8 +587,10 @@ export function parseWorktreeReceipt(id: string, text: string): Receipt {
   const counts: Record<string, number> = {};
   for (const result of last.values()) bump(counts, result);
 
-  const delta = total ? Number(total[4]) : NaN;
-  const totalTime = total ? Number(total[0]) * 1000 : NaN;
+  const deltaRaw = total?.[4]?.trim() ?? "";
+  const delta = deltaRaw === "" ? NaN : Number(deltaRaw);
+  const totalTimeRaw = total?.[0]?.trim() ?? "";
+  const totalTime = totalTimeRaw === "" ? NaN : Number(totalTimeRaw) * 1000;
   const state = total ? (total[2] || "unrecorded").toLowerCase() : "incomplete";
   return {
     id,
@@ -586,7 +600,7 @@ export function parseWorktreeReceipt(id: string, text: string): Receipt {
     state,
     refusal: null,
     // Only a TOTAL row marked DONE claims a df change.
-    freedBytes: state === "done" && total && total[4] !== undefined && total[4] !== "" && Number.isFinite(delta) ? delta : null,
+    freedBytes: state === "done" && Number.isFinite(delta) ? delta : null,
     counts,
   };
 }
@@ -601,6 +615,12 @@ export function freedTotal(receipts: Receipt[]): number {
   return receipts.reduce((sum, r) => (r.mode === "execute" && r.freedBytes !== null ? sum + r.freedBytes : sum), 0);
 }
 
+async function readRegularReceipt(filePath: string): Promise<string> {
+  const stat = await fsp.lstat(filePath);
+  if (!stat.isFile() || stat.size > MAX_RECEIPT_BYTES) return "";
+  return fsp.readFile(filePath, "utf8");
+}
+
 export async function readReceipts(dir: string, limit = 20): Promise<Loaded<Receipt[]>> {
   const receiptsDir = join(dir, "receipts");
   let names: string[];
@@ -609,35 +629,42 @@ export async function readReceipts(dir: string, limit = 20): Promise<Loaded<Rece
   } catch {
     return { ok: false, reason: "no disk-clean receipts yet" };
   }
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 20;
   const found: Receipt[] = [];
   for (const name of names) {
     if (REAP_FILE.test(name)) {
       try {
-        found.push(parseReapReceipt(name, await fsp.readFile(join(receiptsDir, name), "utf8")));
+        found.push(parseReapReceipt(name, await readRegularReceipt(join(receiptsDir, name))));
       } catch {
         found.push(parseReapReceipt(name, ""));
       }
     } else if (CYCLE_FILE.test(name)) {
       try {
-        found.push(parseCycleReceipt(name, await fsp.readFile(join(receiptsDir, name), "utf8")));
+        found.push(parseCycleReceipt(name, await readRegularReceipt(join(receiptsDir, name))));
       } catch {
         found.push(parseCycleReceipt(name, ""));
       }
     } else if (LOG_COMPRESS_FILE.test(name)) {
       try {
-        found.push(parseLogCompressReceipt(name, await fsp.readFile(join(receiptsDir, name), "utf8")));
+        found.push(parseLogCompressReceipt(name, await readRegularReceipt(join(receiptsDir, name))));
       } catch {
         found.push(parseLogCompressReceipt(name, ""));
       }
     } else if (WORKTREE_DIR.test(name)) {
       try {
-        found.push(parseWorktreeReceipt(name, await fsp.readFile(join(receiptsDir, name, "receipt.tsv"), "utf8")));
+        const entryDir = join(receiptsDir, name);
+        const dirStat = await fsp.lstat(entryDir);
+        if (!dirStat.isDirectory()) {
+          found.push(parseWorktreeReceipt(name, ""));
+          continue;
+        }
+        found.push(parseWorktreeReceipt(name, await readRegularReceipt(join(entryDir, "receipt.tsv"))));
       } catch {
         found.push(parseWorktreeReceipt(name, ""));
       }
     }
   }
-  return { ok: true, value: sortReceipts(found).slice(0, limit) };
+  return { ok: true, value: sortReceipts(found).slice(0, safeLimit) };
 }
 
 async function diskCapacity(): Promise<Loaded<number>> {

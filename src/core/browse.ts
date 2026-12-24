@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promises as fsp } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { CategoryId } from "./categories";
 import { isWhole, type Usage } from "./classify";
 import { du, type Item } from "./scan";
@@ -97,9 +97,10 @@ const DEPTH = 12;
  * in one du walk, then follows the biggest child down for as long as it holds
  * most of its parent.
  */
-export function findCulprit(path: string, onDone: (culprit: Culprit) => void): ListHandle {
+export function findCulprit(rawPath: string, onDone: (culprit: Culprit) => void): ListHandle {
+  const path = resolve(rawPath);
   let cancelled = false;
-  const child = spawn("du", ["-kx", "-d", String(DEPTH), path], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn("du", ["-kx", "-d", String(DEPTH), "--", path], { stdio: ["ignore", "pipe", "ignore"] });
   const sizes = new Map<string, number>();
   const kids = new Map<string, Item[]>();
   let buffer = "";

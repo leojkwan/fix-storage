@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import test from "node:test";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const fixtures = fileURLToPath(new URL("./fixtures/", import.meta.url));
 const dc = await import(new URL("../dist/core/diskclean.js", import.meta.url));
+const fmt = await import(new URL("../dist/core/format.js", import.meta.url));
 const view = await import(new URL("../dist/core/producers.js", import.meta.url));
 
 const source = (skill, options = {}) =>
@@ -584,4 +585,122 @@ test("runDoctor timeout cleans up detached process group including grandchildren
   assert.equal(res3.ok, false);
   assert.match(res3.reason, /cancelled/);
   assert.equal(pidAlive(cancelPid), false, "cancelled doctor grandchild must be terminated");
+});
+
+test("parseReapReceipt handles structured refusals and parseWorktreeReceipt ignores blank TOTAL timestamps", () => {
+  const objRefused = dc.parseReapReceipt(
+    "build-output-reap-obj-execute.json",
+    JSON.stringify({
+      mode: "execute",
+      state: "complete",
+      refusal: { detail: "build lock active" },
+      free_start_bytes: 100,
+      free_end_bytes: 500,
+      items: [],
+    }),
+  );
+  assert.equal(objRefused.refusal, "build lock active");
+  assert.equal(objRefused.freedBytes, null, "structured refusal must block freedBytes claim");
+
+  const blankRefusal = dc.parseReapReceipt(
+    "build-output-reap-blank-execute.json",
+    JSON.stringify({
+      mode: "execute",
+      state: "complete",
+      refusal: "   ",
+      free_start_bytes: 100,
+      free_end_bytes: 500,
+      items: [],
+    }),
+  );
+  assert.equal(blankRefusal.refusal, null);
+  assert.equal(blankRefusal.freedBytes, 400);
+
+  const blankTotalTs = dc.parseWorktreeReceipt(
+    "worktree-execute-blank-ts",
+    [
+      "time\tpath\tresult\tdetail\tdf_delta_bytes",
+      "1767268800\t/tmp/wt1\tREMOVED\tok\t",
+      "   \tTOTAL\tDONE\tok\t2048",
+    ].join("\n"),
+  );
+  assert.equal(blankTotalTs.at, 1767268800 * 1000, "blank TOTAL timestamp must fall back to lastTime, not 1970");
+  assert.equal(blankTotalTs.freedBytes, 2048);
+
+  const negGap = dc.parseDoctor(
+    JSON.stringify({
+      schema: "disk-clean.doctor/1",
+      measured_at: "2026-01-01T00:00:00Z",
+      free: { gib: 60, floor_gib: 50, target_gib: 100, gap_gib: -10, state: "below_target" },
+      producers: [],
+      healthy: true,
+    }),
+    0,
+  );
+  assert.equal(negGap.ok, true);
+  assert.equal(negGap.value.free.gap_gib, 40);
+});
+
+test("readReceipts rejects symlinks and non-positive limits, and format guards non-finite bytes", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "fix-storage-symlink-"));
+  const receiptsDir = join(dir, "receipts");
+  await mkdir(receiptsDir, { recursive: true });
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const outside = join(dir, "secret.json");
+  await writeFile(
+    outside,
+    JSON.stringify({ mode: "execute", state: "complete", free_start_bytes: 1, free_end_bytes: 9999, items: [] }),
+  );
+  await symlink(outside, join(receiptsDir, "build-output-reap-sym-execute.json"));
+
+  const outsideDir = join(dir, "outside-wt");
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(
+    join(outsideDir, "receipt.tsv"),
+    "time\tpath\tresult\tdetail\tdf_delta_bytes\n1767268800\tTOTAL\tDONE\tok\t9999\n",
+  );
+  await symlink(outsideDir, join(receiptsDir, "worktree-execute-sym"));
+
+  const loaded = await dc.readReceipts(dir, 20);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.value.length, 2);
+  for (const r of loaded.value) {
+    assert.equal(r.state, "unreadable");
+    assert.equal(r.freedBytes, null);
+  }
+
+  const zero = await dc.readReceipts(dir, 0);
+  assert.equal(zero.ok, true);
+  assert.deepEqual(zero.value, []);
+
+  const neg = await dc.readReceipts(dir, -1);
+  assert.equal(neg.ok, true);
+  assert.deepEqual(neg.value, []);
+
+  assert.equal(fmt.gb(Number.NaN), "0.0 GB");
+  assert.equal(fmt.gb(Number.POSITIVE_INFINITY), "0.0 GB");
+  assert.equal(fmt.capacity(-1000), "0 GB");
+  assert.equal(fmt.capacity(Number.NaN), "0 GB");
+  assert.equal(fmt.size(Number.NaN), "0 KB");
+  assert.equal(fmt.size(Number.POSITIVE_INFINITY), "0 KB");
+});
+
+test("runDoctor stops cleanly when stdout exceeds MAX_DOCTOR_STDOUT_BYTES", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "fix-storage-bigout-"));
+  const scriptsDir = join(dir, "scripts");
+  await mkdir(scriptsDir, { recursive: true });
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  await writeFile(
+    join(scriptsDir, "producer-doctor.sh"),
+    "#!/usr/bin/env bash\nhead -c 5242880 /dev/zero | tr '\\0' 'x'\n",
+    { mode: 0o755 },
+  );
+  const res = await dc.runDoctor(dir, 10_000, 150).done;
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /size limit/);
 });
