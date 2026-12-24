@@ -77,7 +77,7 @@ interface DuResult {
 /** Disk usage of one folder via du, which is far faster than walking it in JS. */
 export function du(path: string, children: Set<ChildProcess>): Promise<DuResult> {
   return new Promise((resolve) => {
-    const child = spawn("du", ["-skx", path], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("du", ["-skx", "--", path], { stdio: ["ignore", "pipe", "pipe"] });
     children.add(child);
     let out = "";
     let err = "";
@@ -98,6 +98,7 @@ export function du(path: string, children: Set<ChildProcess>): Promise<DuResult>
         if (error || cpu === "") return;
         if (cpu === lastCpu) {
           stalled = true;
+          clearInterval(watchdog);
           child.kill();
         }
         lastCpu = cpu;
