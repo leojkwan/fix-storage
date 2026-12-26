@@ -105,16 +105,16 @@ export function du(path: string, children: Set<ChildProcess>): Promise<DuResult>
       });
     }, STALL_CHECK_MS);
 
-    const finish = () => {
+    const finish = (code: number | null) => {
       clearInterval(watchdog);
       children.delete(child);
       const kb = Number.parseInt(out, 10);
       resolve({
         bytes: Number.isFinite(kb) ? kb * 1024 : 0,
-        denied: stalled || /not permitted|Permission denied/.test(err),
+        denied: code !== 0 || !Number.isFinite(kb) || stalled || /not permitted|Permission denied/.test(err),
       });
     };
-    child.on("error", finish);
+    child.on("error", () => finish(null));
     child.on("close", finish);
   });
 }

@@ -11,6 +11,9 @@ const HELP = `fix-storage: see how much disk is free and which producers keep fi
 
 Usage: fix-storage [options]
 
+  --folder PATH  Rank the ten largest entries in one folder and exit.
+                 Try --folder . in a project. No disk-clean setup needed.
+
   (no options)   Open the Producers screen: free space against a floor and a
                  target, failing producers by owner, and past clean-up
                  receipts, read from the disk-clean tool. Needs a terminal with
@@ -34,6 +37,17 @@ if (args.includes("-h") || args.includes("--help")) {
   process.exit(0);
 }
 
+const folderIndex = args.indexOf("--folder");
+let folder;
+if (folderIndex !== -1) {
+  folder = args[folderIndex + 1];
+  if (!folder || folder.startsWith("-") || args.includes("--scan") || args.includes("--demo")) {
+    process.stderr.write("fix-storage: use --folder PATH without --scan or --demo. Try --folder .\n");
+    process.exit(2);
+  }
+  args.splice(folderIndex, 2);
+}
+
 const known = new Set(["--dry-run", "--demo", "--plain", "--json", "--scan"]);
 const unknown = args.find((arg) => !known.has(arg));
 if (unknown) {
@@ -41,9 +55,9 @@ if (unknown) {
   process.exit(2);
 }
 
-if (args.includes("--plain") || args.includes("--json") || !process.stdout.isTTY) {
+if (folder || args.includes("--plain") || args.includes("--json") || !process.stdout.isTTY) {
   require(path.join(appDir, "dist", "plain.js"))
-    .runPlain(args)
+    .runPlain(args, folder)
     .catch((error) => {
       process.stderr.write(`fix-storage: ${error && error.message ? error.message : error}\n`);
       process.exit(1);
