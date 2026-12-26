@@ -1,14 +1,57 @@
-## Read-only fork
+# fix-storage
 
-This fork keeps the interface of [govijr/fix-storage](https://github.com/govijr/fix-storage)
-as a read-only disk viewer. File deletion, moving to Trash and category clearing
-have been removed so a future deletion engine can use separately audited
-executors. It has no installer and no releases: run it from source. The upstream
-installer would install the original app, which can delete files.
+Find the ten largest files and folders in a Mac project. Recognize common build outputs and dependencies by their names. This fork is read-only. It never removes files or empties the Trash. The [upstream project](https://github.com/govijr/fix-storage) has different behavior and its installer can install deletion features.
+
+## Try it on this checkout
+
+You need macOS, Node.js 20.11 or newer, and npm. You can run this report without a graphics runtime, disk-clean, or extra permissions.
+
+```sh
+git clone https://github.com/leojkwan/fix-storage.git
+cd fix-storage
+npm ci --ignore-scripts
+npm run build
+node bin/fix-storage.cjs --folder .
+```
+
+Look for `node_modules/  · rebuilds with npm install`. Run it again on a directory you choose. Quote paths with spaces.
+
+```sh
+node bin/fix-storage.cjs --folder "../my project"
+node bin/fix-storage.cjs --folder . --json
+```
+
+The report ranks direct children by allocated space, including hidden entries. Each directory includes its contents. It skips symlinks and prints names relative to the folder. JSON gives byte counts in `largest[].bytes`. If the directory cannot be read or a measurement fails, the command exits nonzero instead of reporting a misleading zero. Large trees can take longer.
+
+## Explore the disk viewer
+
+Run `node bin/fix-storage.cjs --scan --demo --plain` to see a simulated disk without measuring your own. For the interactive terminal, run `npm ci` with install scripts enabled to install the graphics runtime, then `npm start -- --scan --demo`. Remove `--demo` only when you want to measure the Mac.
+
+<img width="3344" height="2160" alt="image" src="https://github.com/user-attachments/assets/bbd9ade2-e996-4e2f-9979-ff73b57738f1" />
+
+## Why
+
+"System Data: 86 GB" and a full disk warning don't tell you what to do. fix-storage measures your disk the way Finder's Storage panel does, then goes further:
+
+- **Finds the culprit.** Under every big folder it prints where the space actually is, following the biggest subfolder down: `└ mostly in app/node_modules/  31.2 GB · 77%  junk`. Press `g` to jump straight there.
+- **Labels everything.** Each item is tagged `junk`, `unused`, `system` or left as yours, with a one-line reason: *rebuilds with npm install · not touched in 7 months*, *installer · not needed once installed*, *screen capture from 3 weeks ago*.
+- **Shows when you last used it.** Last-opened dates come from Spotlight, so an app you haven't opened in two years stands out.
+- **Feels like a terminal tool.** One monospace font, keyboard first, mouse optional, with a live dot-matrix disk meter drawn in real pixels.
+
+## Other modes
+
+From the built checkout, use `node bin/fix-storage.cjs` with these options. A terminal with the kitty graphics protocol can show the graphical view. Other terminals get a character view.
+
+```sh
+node bin/fix-storage.cjs --demo          # simulated producers and receipts
+node bin/fix-storage.cjs --scan          # browse the Mac, measuring folders with du
+node bin/fix-storage.cjs --scan --json   # print a disk summary as JSON
+node bin/fix-storage.cjs --plain         # print the disk-clean summary
+```
 
 ### Producers screen
 
-The app now opens on a **Producers** screen fed by the external `disk-clean`
+With no options, the app opens on a **Producers** screen fed by the external `disk-clean`
 tool. It shows free space against a floor and a target, which producers are
 failing and who owns each, and what past clean-up runs freed according to `df`.
 It runs no `du` and no key cleans anything.
@@ -30,58 +73,7 @@ It runs no `du` and no key cleans anything.
 | `r` | ask the doctor again and reread receipts |
 | `q` | quit |
 
-<div align="center">
-
-# fix-storage
-
-**See what is filling your Mac's disk and find the culprit, from the terminal.**
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
-
-<img width="3344" height="2160" alt="image" src="https://github.com/user-attachments/assets/bbd9ade2-e996-4e2f-9979-ff73b57738f1" />
-
-</div>
-
----
-
-## Why
-
-"System Data: 86 GB" and a full disk warning don't tell you what to do. fix-storage measures your disk the way Finder's Storage panel does, then goes further:
-
-- **Finds the culprit.** Under every big folder it prints where the space actually is, following the biggest subfolder down: `└ mostly in app/node_modules/  31.2 GB · 77%  junk`. Press `g` to jump straight there.
-- **Labels everything.** Each item is tagged `junk`, `unused`, `system` or left as yours, with a one-line reason: *rebuilds with npm install · not touched in 7 months*, *installer · not needed once installed*, *screen capture from 3 weeks ago*.
-- **Shows when you last used it.** Last-opened dates come from Spotlight, so an app you haven't opened in two years stands out.
-- **Feels like a terminal tool.** One monospace font, keyboard first, mouse optional, with a live dot-matrix disk meter drawn in real pixels.
-
-## Install
-
-```bash
-git clone https://github.com/leojkwan/fix-storage && cd fix-storage
-npm install && npm start
-```
-
-**Requirements**
-
-- macOS (Apple silicon or Intel)
-- Node.js 20.11 or newer (`brew install node`)
-- For the graphical view: a terminal with the kitty graphics protocol, such as [Ghostty](https://ghostty.org), [kitty](https://sw.kovidgoyal.net/kitty/), [WezTerm](https://wezfurlong.org/wezterm/) or iTerm2. Other terminals get a character-only view.
-
-## Usage
-
-```bash
-fix-storage              # open the Producers screen (disk-clean doctor and receipts)
-fix-storage --scan       # open the folder browser; measures folders with du
-fix-storage --dry-run    # accepted for compatibility; has no effect
-fix-storage --demo       # made-up data, to try the interface; reads and deletes nothing
-fix-storage --plain      # print the producers and receipts summary and exit
-fix-storage --json       # print that summary as JSON and exit
-```
-
-> [!TIP]
-> Give your terminal **Full Disk Access** (System Settings → Privacy & Security → Full Disk Access) so the scan can read Mail, Messages, Safari and other protected folders. Without it, those folders are counted under *System data*.
-
-### Keys
+### Folder browser keys
 
 | Key | In the category list | In a folder |
 | --- | --- | --- |
@@ -145,7 +137,7 @@ src/
     store.ts        app state and actions
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose changes and cut a release.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose changes.
 
 ## License
 

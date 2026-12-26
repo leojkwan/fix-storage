@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `--folder PATH` ranks the ten largest direct children of a project in text or JSON. It runs without the disk-clean helper or graphical terminal.
 - Producers screen, the new default: free space against a floor and a target, failing producers by owner, and disk-clean receipts with df-measured freed space. Plans are never counted as freed. `--plain` and `--json` print the same summary.
 - `--scan` opens the folder browser, which is no longer the default because it runs `du`.
 

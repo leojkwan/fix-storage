@@ -22,24 +22,33 @@ export function forgetAllSizes() {
 /**
  * Measures everything directly inside a folder: loose files straight away,
  * subfolders with du, a few at a time. Calls back with the list so far,
- * largest first, and once more with done = true.
+ * largest first, and once more with done = true. For a one-shot report,
+ * supply onError to get one complete measurement or an error, never partial data.
  */
-export function listFolder(path: string, onUpdate: (items: Item[], done: boolean, current: string) => void): ListHandle {
+export function listFolder(
+  path: string,
+  onUpdate: (items: Item[], done: boolean, current: string) => void,
+  onError?: (error: Error) => void,
+): ListHandle {
+  const report = onError !== undefined;
   const children = new Set<ChildProcess>();
   let cancelled = false;
   const items: Item[] = [];
-  const sorted = () => [...items].sort((a, b) => b.size - a.size);
+  const sorted = () => [...items].sort((a, b) => b.size - a.size || a.path.localeCompare(b.path));
 
   const run = async () => {
     let entries;
     try {
+      if (report && !(await fsp.lstat(path)).isDirectory()) throw new Error("Choose a directory directly. Files and symbolic links are unsupported.");
       entries = await fsp.readdir(path, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      if (report) throw error;
       if (!cancelled) onUpdate([], true, "");
       return;
     }
     const folders: string[] = [];
     for (const entry of entries) {
+      if (report && entry.isSymbolicLink()) continue;
       const child = join(path, entry.name);
       if (entry.isDirectory()) {
         folders.push(child);
@@ -48,35 +57,38 @@ export function listFolder(path: string, onUpdate: (items: Item[], done: boolean
       try {
         const stat = await fsp.lstat(child);
         items.push({ path: child, size: stat.blocks * 512, dir: false });
-      } catch {
-        // vanished
+      } catch (error) {
+        if (report) throw error;
+        // A file can disappear while browsing.
       }
     }
     if (cancelled) return;
-    onUpdate(sorted(), folders.length === 0, folders[0] ?? "");
+    if (!report && folders.length > 0) onUpdate(sorted(), false, folders[0] ?? "");
 
     let next = 0;
     const worker = async () => {
       while (!cancelled && next < folders.length) {
         const folder = folders[next++];
         const cached = known.get(folder);
-        const bytes = cached ?? (await du(folder, children)).bytes;
+        const result = cached === undefined ? await du(folder, children) : { bytes: cached, denied: false };
         if (cancelled) return;
-        items.push({ path: folder, size: bytes, dir: true });
-        onUpdate(sorted(), false, folder);
+        if (result.denied && report) throw new Error("Could not measure all folders with du.");
+        items.push({ path: folder, size: result.bytes, dir: true });
+        if (!report) onUpdate(sorted(), false, folder);
       }
     };
     await Promise.all(Array.from({ length: 4 }, worker));
     if (!cancelled) onUpdate(sorted(), true, "");
   };
-  void run();
-
-  return {
-    cancel() {
-      cancelled = true;
-      for (const child of children) child.kill();
-    },
-  };
+  function cancel() {
+    cancelled = true;
+    for (const child of children) child.kill();
+  }
+  void run().catch((error) => {
+    cancel();
+    onError?.(error);
+  });
+  return { cancel };
 }
 
 // ---- culprits -------------------------------------------------------------
